@@ -30,6 +30,13 @@
 //! - **Approval rooms.** The admin and moderators hold the room's *ask key*
 //!   (sealed to each moderator here); join requests are sealed with it.
 //!
+//! - **Post-quantum signatures.** Entries, moderator actions and Apps also
+//!   carry an ML-DSA-87 signature (`pq::PqSig`), so they stay unforgeable if
+//!   Ed25519 falls (a quantum computer, or a discrete-log advance). Members
+//!   pin the admin's ML-DSA key from the first entry that has one, and from
+//!   then on refuse entries without it; the moderator list names each
+//!   moderator's key by fingerprint. Older apps ignore the extra field.
+//!
 //! Formal analysis of these rules is still required (spec §20).
 
 use serde::{Deserialize, Serialize};
@@ -61,13 +68,18 @@ pub struct Moderator {
     /// Their room-only ML-KEM key (seals above are post-quantum when known).
     #[serde(default)]
     pub kem: Option<Vec<u8>>,
+    /// Fingerprint of their ML-DSA-87 key: their actions must carry a
+    /// post-quantum signature by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<[u8; 32]>,
 }
 
 /// Admin: name a moderator (a fresh room-only signing key, sealed to them).
 pub fn new_moderator(room_id: &[u8; 32], member: &[u8; 32], kem: Option<&[u8]>, ask: Option<&[u8; 32]>) -> Moderator {
     let seed = crate::random_bytes::<32>();
     let key = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-    let mut m = Moderator { member: *member, key, seed: crate::room::seal_secret_to(member, kem, &seed, room_id), ask: Vec::new(), kem: kem.map(<[u8]>::to_vec) };
+    let pq = Some(crate::pq::dsa_fingerprint(&crate::pq::room_dsa_public(&seed)));
+    let mut m = Moderator { member: *member, key, seed: crate::room::seal_secret_to(member, kem, &seed, room_id), ask: Vec::new(), kem: kem.map(<[u8]>::to_vec), pq };
     reseal_ask(room_id, &mut m, ask);
     m
 }
@@ -121,28 +133,54 @@ pub struct ModEntry {
     /// losing moderator rights) cancels a re-posted copy.
     #[serde(default)]
     pub seq: u64,
+    /// Post-quantum half of the signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<crate::pq::PqSig>,
 }
+
+const MOD_CTX: &[u8] = b"sentinel/v1/room-mod";
+const ENTRY_CTX: &[u8] = b"sentinel/v1/room-authority";
 
 /// A moderator (or the admin, with the admin seed) signs an action, at
 /// Authority Log position `seq`.
 pub fn sign_mod(seed: &[u8; 32], room_id: &[u8; 32], seq: u64, action: ModAction) -> Vec<u8> {
     let k = ed25519_dalek::SigningKey::from_bytes(seed);
-    let e = ModEntry { room_id: *room_id, id: crate::random_bytes::<16>(), action, seq };
+    let mut e = ModEntry { room_id: *room_id, id: crate::random_bytes::<16>(), action, seq, pq: None };
+    e.pq = crate::pq::PqSig::make(seed, MOD_CTX, &cbor(&e));
     Envelope::sign(&k, MOD_KIND, cbor(&e)).encode().expect("mod entry encodes")
 }
 
+/// Check the post-quantum half of a room object's signature: a `pq` that's
+/// there must be valid, and when the signer's ML-DSA key is known
+/// (`want`, by fingerprint) it must be there and be by that key.
+pub(crate) fn pq_ok(pq: Option<&crate::pq::PqSig>, ctx: &[u8], body: &[u8], want: Option<[u8; 32]>) -> bool {
+    if pq.is_some_and(|p| !p.check(ctx, body)) {
+        return false;
+    }
+    match want {
+        None => true,
+        Some(w) => pq.is_some_and(|p| crate::pq::dsa_fingerprint(&p.key) == w),
+    }
+}
+
 /// Check a moderator action: for this room and signed by the admin key or
-/// one of `mods`. Returns (signer, entry).
-pub fn verify_mod(room_id: &[u8; 32], mods: &[Moderator], signed: &[u8]) -> Option<([u8; 32], ModEntry)> {
+/// one of `mods`. `admin_pq` is the admin's pinned ML-DSA key (see
+/// [`Log::admin_pq`]). Returns (signer, entry).
+pub fn verify_mod(room_id: &[u8; 32], mods: &[Moderator], admin_pq: Option<&[u8]>, signed: &[u8]) -> Option<([u8; 32], ModEntry)> {
     let env = Envelope::decode_verified(signed).ok()?;
     if env.kind != MOD_KIND {
         return None;
     }
     let admin = room_id_for(&env.author) == *room_id;
-    if !admin && !mods.iter().any(|m| m.key == env.author) {
+    let want = if admin {
+        admin_pq.map(crate::pq::dsa_fingerprint)
+    } else {
+        mods.iter().find(|m| m.key == env.author)?.pq
+    };
+    let e: ModEntry = ciborium::from_reader(env.body.as_slice()).ok()?;
+    if !pq_ok(e.pq.as_ref(), MOD_CTX, &env.body, want) {
         return None;
     }
-    let e: ModEntry = ciborium::from_reader(env.body.as_slice()).ok()?;
     (e.room_id == *room_id).then_some((env.author, e))
 }
 
@@ -198,6 +236,9 @@ pub struct Entry {
     pub seq: u64,
     pub prev: [u8; 32],
     pub action: Action,
+    /// Post-quantum half of the admin's signature (set by [`sign`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<crate::pq::PqSig>,
 }
 
 impl Entry {
@@ -220,7 +261,10 @@ pub fn hash(signed: &[u8]) -> [u8; 32] {
 /// Admin: sign the next entry. Returns (signed bytes, its hash).
 pub fn sign(admin_seed: &[u8; 32], entry: &Entry) -> (Vec<u8>, [u8; 32]) {
     let k = ed25519_dalek::SigningKey::from_bytes(admin_seed);
-    let signed = Envelope::sign(&k, KIND, cbor(entry)).encode().expect("entry encodes");
+    let mut entry = entry.clone();
+    entry.pq = None;
+    entry.pq = crate::pq::PqSig::make(admin_seed, ENTRY_CTX, &cbor(&entry));
+    let signed = Envelope::sign(&k, KIND, cbor(&entry)).encode().expect("entry encodes");
     let h = hash(&signed);
     (signed, h)
 }
@@ -236,6 +280,10 @@ pub fn verify(room_id: &[u8; 32], signed: &[u8]) -> Option<(Entry, [u8; 32])> {
         return None;
     }
     let e: Entry = ciborium::from_reader(env.body.as_slice()).ok()?;
+    // (Whether it *must* carry one is the log's call: see `Log::admin_pq`.)
+    if !pq_ok(e.pq.as_ref(), ENTRY_CTX, &env.body, None) {
+        return None;
+    }
     (e.room_id == *room_id && e.seq > 0).then(|| (e, hash(signed)))
 }
 
@@ -272,6 +320,10 @@ pub struct Log {
     pub pending: Vec<Vec<u8>>,
     /// The admin key signed conflicting entries.
     pub fork: bool,
+    /// The admin's ML-DSA-87 key, pinned from the first entry that carried
+    /// one. From then on, entries without a signature by it are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_pq: Option<Vec<u8>>,
 }
 
 impl Log {
@@ -282,7 +334,18 @@ impl Log {
         }
     }
 
+    /// Signed the post-quantum way once the admin's key is pinned.
+    fn pq_fits(&self, e: &Entry) -> bool {
+        match &self.admin_pq {
+            None => true,
+            Some(k) => e.pq.as_ref().is_some_and(|p| p.key == *k),
+        }
+    }
+
     fn apply(&mut self, e: &Entry, h: [u8; 32]) {
+        if self.admin_pq.is_none() {
+            self.admin_pq = e.pq.as_ref().map(|p| p.key.clone());
+        }
         self.seq = e.seq;
         self.head = h;
         self.note(e.seq, h);
@@ -310,6 +373,9 @@ impl Log {
     /// old checkpoint, and the newest one must win.
     pub fn offer_signed(&mut self, room_id: &[u8; 32], signed: &[u8]) -> Vec<(Entry, Vec<u8>)> {
         let Some((e, h)) = verify(room_id, signed) else { return Vec::new() };
+        if !self.pq_fits(&e) {
+            return Vec::new();
+        }
         if let Some((_, old)) = self.seen.iter().find(|(s, _)| *s == e.seq) {
             if *old != h {
                 self.fork = true;
@@ -344,7 +410,7 @@ impl Log {
             .pending
             .iter()
             .filter_map(|p| verify(room_id, p).map(|(e, h)| (e, h, p.clone())))
-            .filter(|(e, _, _)| e.resync() && e.seq > self.seq + 1)
+            .filter(|(e, _, _)| e.resync() && e.seq > self.seq + 1 && self.pq_fits(e))
             .max_by_key(|(e, _, _)| e.seq);
         if let Some((e, h, signed)) = best {
             self.pending.retain(|p| *p != signed);
@@ -362,7 +428,7 @@ impl Log {
             let pending = std::mem::take(&mut self.pending);
             for p in pending {
                 match verify(room_id, &p) {
-                    Some((pe, ph)) if pe.seq > self.seq => {
+                    Some((pe, ph)) if pe.seq > self.seq && self.pq_fits(&pe) => {
                         if !applied && self.try_apply(&pe, ph) {
                             out.push((pe, p));
                             applied = true;
@@ -391,7 +457,7 @@ mod tests {
     use crate::room::{member_pub, new_room_with_admin};
 
     fn entry(room_id: [u8; 32], seq: u64, prev: [u8; 32], action: Action) -> Entry {
-        Entry { room_id, seq, prev, action }
+        Entry { room_id, seq, prev, action, pq: None }
     }
 
     fn details(n: &str) -> Action {
@@ -504,14 +570,14 @@ mod tests {
         // Their actions verify; anyone else's don't; the admin's do.
         let hide = ModAction::Hide { session_id: "s".into(), index: 1 };
         let signed = sign_mod(&seed, &room, 0, hide.clone());
-        let (who, e) = verify_mod(&room, &mods, &signed).unwrap();
+        let (who, e) = verify_mod(&room, &mods, None, &signed).unwrap();
         assert_eq!((who, e.action), (m.key, hide.clone()));
-        assert!(verify_mod(&room, &mods, &sign_mod(&other, &room, 0, hide.clone())).is_none());
-        assert!(verify_mod(&room, &mods, &sign_mod(&admin, &room, 0, hide.clone())).is_some());
+        assert!(verify_mod(&room, &mods, None, &sign_mod(&other, &room, 0, hide.clone())).is_none());
+        assert!(verify_mod(&room, &mods, None, &sign_mod(&admin, &room, 0, hide.clone())).is_some());
         // Removed from the list: refused. Another room: refused.
-        assert!(verify_mod(&room, &[], &signed).is_none());
+        assert!(verify_mod(&room, &[], None, &signed).is_none());
         let (room2, _, _) = new_room_with_admin();
-        assert!(verify_mod(&room2, &mods, &signed).is_none());
+        assert!(verify_mod(&room2, &mods, None, &signed).is_none());
         // A moderator entry whose sealed seed doesn't match its key is ignored.
         let mut bad = m.clone();
         bad.key = [9; 32];
@@ -520,6 +586,65 @@ mod tests {
         let mut m2 = m;
         reseal_ask(&room, &mut m2, None);
         assert_eq!(my_moderator(&room, &[m2], &m_secret, Some(&kem(&m_secret))).unwrap().1, None);
+    }
+
+    /// Signed the way apps before ML-DSA did (or by someone who can forge
+    /// only Ed25519): no post-quantum half.
+    fn classic(seed: &[u8; 32], kind: &str, body: Vec<u8>) -> Vec<u8> {
+        Envelope::sign(&ed25519_dalek::SigningKey::from_bytes(seed), kind, body).encode().unwrap()
+    }
+
+    #[test]
+    fn post_quantum_signatures_are_pinned_and_then_required() {
+        let (room, _, admin) = new_room_with_admin();
+        let mut log = Log::default();
+        // An old app's entry still applies, and pins nothing.
+        let e1 = entry(room, 1, [0; 32], details("one"));
+        let s1 = classic(&admin, KIND, cbor(&e1));
+        assert_eq!(log.offer(&room, &s1).len(), 1);
+        assert!(log.admin_pq.is_none());
+        // The first entry with an ML-DSA-87 signature pins the admin's key.
+        let (s2, h2) = sign(&admin, &entry(room, 2, hash(&s1), details("two")));
+        assert_eq!(log.offer(&room, &s2).len(), 1);
+        assert_eq!(log.admin_pq.as_deref(), Some(crate::pq::room_dsa_public(&admin).as_slice()));
+        // From then on, an Ed25519-only entry is refused (not a fork either).
+        let s3 = classic(&admin, KIND, cbor(&entry(room, 3, h2, details("forged"))));
+        assert!(log.offer(&room, &s3).is_empty());
+        assert!(!log.fork && log.seq == 2);
+        // So is one carrying another ML-DSA key, even with a valid Ed25519
+        // signature (someone who broke Ed25519 but not ML-DSA).
+        let mut e3 = entry(room, 3, h2, details("forged"));
+        e3.pq = crate::pq::PqSig::make(&[7; 32], ENTRY_CTX, &cbor(&e3));
+        assert!(log.offer(&room, &classic(&admin, KIND, cbor(&e3))).is_empty());
+        // A valid ML-DSA signature lifted onto a different entry fails too.
+        let (s3ok, _) = sign(&admin, &entry(room, 3, h2, details("three")));
+        let lifted = Envelope::decode_verified(&s3ok).unwrap();
+        let mut moved: Entry = ciborium::from_reader(lifted.body.as_slice()).unwrap();
+        moved.action = details("changed");
+        assert!(verify(&room, &classic(&admin, KIND, cbor(&moved))).is_none());
+        // The real next entry applies.
+        assert_eq!(log.offer(&room, &s3ok).len(), 1);
+        assert_eq!(log.seq, 3);
+    }
+
+    #[test]
+    fn moderator_actions_need_their_post_quantum_key() {
+        let (room, _, admin) = new_room_with_admin();
+        let m_secret = crate::random_bytes::<32>();
+        let m = new_moderator(&room, &member_pub(&m_secret), None, None);
+        let (seed, _) = my_moderator(&room, std::slice::from_ref(&m), &m_secret, None).unwrap();
+        let mods = vec![m];
+        let hide = ModAction::Hide { session_id: "s".into(), index: 1 };
+        assert!(verify_mod(&room, &mods, None, &sign_mod(&seed, &room, 0, hide.clone())).is_some());
+        // The list names their ML-DSA key: an Ed25519-only action is refused.
+        let old = ModEntry { room_id: room, id: [1; 16], action: hide.clone(), seq: 0, pq: None };
+        assert!(verify_mod(&room, &mods, None, &classic(&seed, MOD_KIND, cbor(&old))).is_none());
+        // The admin's actions: required once the admin's key is pinned.
+        let admin_pq = crate::pq::room_dsa_public(&admin);
+        let old_admin = classic(&admin, MOD_KIND, cbor(&old));
+        assert!(verify_mod(&room, &mods, None, &old_admin).is_some(), "not pinned yet");
+        assert!(verify_mod(&room, &mods, Some(&admin_pq), &old_admin).is_none());
+        assert!(verify_mod(&room, &mods, Some(&admin_pq), &sign_mod(&admin, &room, 0, hide)).is_some());
     }
 
     #[test]

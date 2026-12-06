@@ -387,22 +387,35 @@ pub struct Snapshot {
     pub cut: Cut,
     #[serde(with = "serde_bytes_compat")]
     pub state: Vec<u8>,
+    /// Post-quantum half of the admin's signature (`pq::PqSig`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<crate::pq::PqSig>,
 }
+
+const SNAPSHOT_CTX: &[u8] = b"sentinel/v1/room-app-state";
+const CODE_CTX: &[u8] = b"sentinel/v1/room-app-code";
 
 pub const SNAPSHOT_KIND: &str = "room-app-state";
 
 pub fn sign_snapshot(admin_seed: &[u8; 32], s: &Snapshot) -> Vec<u8> {
     let k = ed25519_dalek::SigningKey::from_bytes(admin_seed);
-    crate::object::Envelope::sign(&k, SNAPSHOT_KIND, cbor(s)).encode().expect("snapshot encodes")
+    let mut s = s.clone();
+    s.pq = None;
+    s.pq = crate::pq::PqSig::make(admin_seed, SNAPSHOT_CTX, &cbor(&s));
+    crate::object::Envelope::sign(&k, SNAPSHOT_KIND, cbor(&s)).encode().expect("snapshot encodes")
 }
 
-/// A snapshot signed by this room's admin key.
-pub fn verify_snapshot(room_id: &[u8; 32], signed: &[u8]) -> Option<Snapshot> {
+/// A snapshot signed by this room's admin key. `admin_pq`: the admin's
+/// pinned ML-DSA key, if known (then its signature is required).
+pub fn verify_snapshot(room_id: &[u8; 32], admin_pq: Option<&[u8]>, signed: &[u8]) -> Option<Snapshot> {
     let env = crate::object::Envelope::decode_verified(signed).ok()?;
     if env.kind != SNAPSHOT_KIND || crate::room::room_id_for(&env.author) != *room_id {
         return None;
     }
     let s: Snapshot = ciborium::from_reader(env.body.as_slice()).ok()?;
+    if !crate::room_auth::pq_ok(s.pq.as_ref(), SNAPSHOT_CTX, &env.body, admin_pq.map(crate::pq::dsa_fingerprint)) {
+        return None;
+    }
     (s.room_id == *room_id && s.state.len() <= MAX_STATE).then_some(s)
 }
 
@@ -426,6 +439,9 @@ pub struct CodePart {
     pub total: u16,
     #[serde(with = "serde_bytes_compat")]
     pub bytes: Vec<u8>,
+    /// Post-quantum half of the admin's signature (`pq::PqSig`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<crate::pq::PqSig>,
 }
 
 pub const CODE_KIND: &str = "room-app-code";
@@ -440,19 +456,24 @@ pub fn sign_code(admin_seed: &[u8; 32], room_id: &[u8; 32], package: &[u8]) -> V
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let p = CodePart { room_id: *room_id, app, part: i as u16, total, bytes: c.to_vec() };
+            let mut p = CodePart { room_id: *room_id, app, part: i as u16, total, bytes: c.to_vec(), pq: None };
+            p.pq = crate::pq::PqSig::make(admin_seed, CODE_CTX, &cbor(&p));
             crate::object::Envelope::sign(&k, CODE_KIND, cbor(&p)).encode().expect("code part encodes")
         })
         .collect()
 }
 
-/// A piece of a package signed by this room's admin key.
-pub fn verify_code(room_id: &[u8; 32], signed: &[u8]) -> Option<CodePart> {
+/// A piece of a package signed by this room's admin key (`admin_pq` as
+/// for [`verify_snapshot`]).
+pub fn verify_code(room_id: &[u8; 32], admin_pq: Option<&[u8]>, signed: &[u8]) -> Option<CodePart> {
     let env = crate::object::Envelope::decode_verified(signed).ok()?;
     if env.kind != CODE_KIND || crate::room::room_id_for(&env.author) != *room_id {
         return None;
     }
     let p: CodePart = ciborium::from_reader(env.body.as_slice()).ok()?;
+    if !crate::room_auth::pq_ok(p.pq.as_ref(), CODE_CTX, &env.body, admin_pq.map(crate::pq::dsa_fingerprint)) {
+        return None;
+    }
     let most = MAX_PACKAGE.div_ceil(CODE_PART) as u16;
     (p.room_id == *room_id && p.total > 0 && p.total <= most && p.part < p.total && p.bytes.len() <= CODE_PART).then_some(p)
 }
@@ -561,12 +582,18 @@ mod tests {
     #[test]
     fn snapshots_are_signed_by_the_admin() {
         let (room, _, admin) = crate::room::new_room_with_admin();
-        let s = Snapshot { room_id: room, app: [1; 32], version: 2, cut: vec![("s".into(), 0, 3)], state: vec![1, 2, 3] };
+        let s = Snapshot { room_id: room, app: [1; 32], version: 2, cut: vec![("s".into(), 0, 3)], state: vec![1, 2, 3], pq: None };
         let signed = sign_snapshot(&admin, &s);
-        assert_eq!(verify_snapshot(&room, &signed), Some(s.clone()));
-        assert!(verify_snapshot(&room, &sign_snapshot(&[9; 32], &s)).is_none());
+        let got = verify_snapshot(&room, None, &signed).unwrap();
+        assert!(got.pq.is_some(), "carries an ML-DSA-87 signature");
+        assert_eq!(Snapshot { pq: None, ..got.clone() }, s);
+        // With the admin's key pinned: still fine; with another key: refused.
+        let pinned = got.pq.clone().unwrap().key;
+        assert!(verify_snapshot(&room, Some(&pinned), &signed).is_some());
+        assert!(verify_snapshot(&room, Some(&crate::pq::room_dsa_public(&[9; 32])), &signed).is_none());
+        assert!(verify_snapshot(&room, None, &sign_snapshot(&[9; 32], &s)).is_none());
         let (other, _, _) = crate::room::new_room_with_admin();
-        assert!(verify_snapshot(&other, &signed).is_none());
+        assert!(verify_snapshot(&other, None, &signed).is_none());
     }
 
     #[test]

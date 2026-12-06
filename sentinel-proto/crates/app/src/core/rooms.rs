@@ -491,7 +491,7 @@ fn rotate_ask(x: &mut RoomState) {
 /// return it sealed for the room box.
 pub(super) fn admin_entry(x: &mut RoomState, action: Action) -> Option<Vec<u8>> {
     let admin = x.admin?;
-    let entry = room_auth::Entry { room_id: x.room_id, seq: x.auth.seq + 1, prev: x.auth.head, action };
+    let entry = room_auth::Entry { room_id: x.room_id, seq: x.auth.seq + 1, prev: x.auth.head, action, pq: None };
     let (signed, _) = room_auth::sign(&admin, &entry);
     x.auth.offer(&x.room_id, &signed);
     Some(room::seal_blob(&x.secret, &room_auth::blob(signed)))
@@ -1551,7 +1551,7 @@ impl Core {
             RoomBlob::Mod { signed } => {
                 self.update(|s| {
                     let Some(x) = s.rooms.iter_mut().find(|x| x.room_id == *room_id) else { return };
-                    let Some((_, e)) = room_auth::verify_mod(room_id, &x.mods, &signed) else { return };
+                    let Some((_, e)) = room_auth::verify_mod(room_id, &x.mods, x.auth.admin_pq.as_deref(), &signed) else { return };
                     // Signed before an Unban or a moderator change: no longer
                     // counts. Far ahead of the log: not yet (left unseen so a
                     // later read can apply it).
@@ -1661,7 +1661,7 @@ impl Core {
             RoomBlob::AppState { signed } => {
                 self.update(|s| {
                     if let Some(x) = s.rooms.iter_mut().find(|x| x.room_id == *room_id) {
-                        x.apps.accept_snapshot(room_id, &signed);
+                        x.apps.accept_snapshot(room_id, x.auth.admin_pq.as_deref(), &signed);
                     }
                 })?;
                 Ok(false)
@@ -1695,7 +1695,7 @@ impl Core {
             RoomBlob::AppCode { signed } => {
                 self.update(|s| {
                     if let Some(x) = s.rooms.iter_mut().find(|x| x.room_id == *room_id) {
-                        x.apps.accept_code(room_id, &signed);
+                        x.apps.accept_code(room_id, x.auth.admin_pq.as_deref(), &signed);
                     }
                 })?;
                 Ok(false)

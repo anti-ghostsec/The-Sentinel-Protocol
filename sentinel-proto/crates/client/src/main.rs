@@ -732,6 +732,7 @@ async fn msg_bench(pillar: &str, messages: usize, bits: u8) -> Result<()> {
         inbox_pub: a_card.inbox_pub,
         inbox_ids: dm::upcoming_inbox_ids(&sentinel_core::random_bytes::<32>()),
         inbox_kem: a_card.inbox_kem.clone(),
+        inbox_kem1024: None,
     };
 
     // Both sides use pre-built circuits, as the app does for its own Pillar.

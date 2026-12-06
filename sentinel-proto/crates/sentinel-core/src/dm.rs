@@ -105,6 +105,9 @@ pub struct ReplyInfo {
     /// This period's inbox ML-KEM key (it rotates every 30 days).
     #[serde(default)]
     pub inbox_kem: Option<Vec<u8>>,
+    /// The same period's ML-KEM-1024 key (preferred by apps that know it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_kem1024: Option<Vec<u8>>,
 }
 
 /* ---- Mailbox shards (spec §10.2, threat #48) ----
@@ -396,6 +399,11 @@ pub fn inbox_kem_public(fetch_secret: &[u8; 32]) -> Vec<u8> {
     crate::pq::kem_public(&inbox_kem_seed(fetch_secret, kem_period(today())))
 }
 
+/// This period's inbox ML-KEM-1024 key (same seed; for reply details).
+pub fn inbox_kem1024_public(fetch_secret: &[u8; 32]) -> Vec<u8> {
+    crate::pq::kem1024_public(&inbox_kem_seed(fetch_secret, kem_period(today())))
+}
+
 /// Describe the account as a contact card.
 ///
 /// The card carries the fallback key and no one-time keys: those are
@@ -418,6 +426,7 @@ pub fn make_card(account: &mut Account, inbox_pub: [u8; 32], inbox_kem: Option<V
         pillar,
         minute: crate::social::coarse_minute(),
         inbox_kem,
+        inbox_kem1024: None,
         prekey_days: (t.saturating_sub(1)..t + PREKEY_DAYS_AHEAD).map(|d| (d, prekey_signer(&fetch_secret, d).verifying_key().to_bytes())).collect(),
     }
 }
@@ -561,7 +570,7 @@ fn seal_olm(account: &Account, session: &mut Session, ratchet: Option<&mut crate
     };
     let mut wire = Wire { sender_identity, olm_type: t as u8, olm, pad: Vec::new(), pq };
     pad_wire(&mut wire);
-    match card.inbox_kem.as_deref().filter(|k| k.len() == crate::pq::KEM_PUBLIC) {
+    match crate::pq::best_kem(card.inbox_kem1024.as_deref(), card.inbox_kem.as_deref()) {
         Some(k) => crate::pq::seal(PQ_SEAL, &card.inbox_pub, &card.inbox_pub, Some(k), &cbor(&wire)),
         None => Some(seal_to(&card.inbox_pub, &cbor(&wire))),
     }
@@ -622,20 +631,26 @@ pub fn unseal(inbox_secret: &[u8; 32], fetch_secret: &[u8; 32], blob: &[u8]) -> 
     let secret = StaticSecret::from(*inbox_secret);
     let my_pub = PublicKey::from(&secret);
     // Hybrid (post-quantum) first: this period's key and a few earlier ones.
-    let hybrid = blob.get(32..34).map(|n| u16::from_le_bytes([n[0], n[1]]) as usize) == Some(crate::pq::KEM_CT);
-    let plain: zeroize::Zeroizing<Vec<u8>> = if hybrid {
-        let now = kem_period(today());
-        (0..KEM_PERIODS_KEPT)
-            .filter_map(|back| now.checked_sub(back))
-            .find_map(|p| {
+    let kem_ct = blob.get(32..34).map(|n| u16::from_le_bytes([n[0], n[1]]) as usize);
+    let hybrid = kem_ct == Some(crate::pq::KEM_CT) || kem_ct == Some(crate::pq::KEM1024_CT);
+    let opened = hybrid
+        .then(|| {
+            let now = kem_period(today());
+            (0..KEM_PERIODS_KEPT).filter_map(|back| now.checked_sub(back)).find_map(|p| {
                 crate::pq::open(PQ_SEAL, my_pub.as_bytes(), inbox_secret, Some(&inbox_kem_seed(fetch_secret, p)), blob)
                     .or_else(|| crate::pq::open(PQ_SEAL, my_pub.as_bytes(), inbox_secret, Some(&legacy_inbox_kem_seed(inbox_secret, p)), blob))
-            })?
-    } else {
-        let eph_pub: [u8; 32] = blob[..32].try_into().ok()?;
-        let shared = secret.diffie_hellman(&PublicKey::from(eph_pub));
-        let key = sealed_key(shared.as_bytes(), &eph_pub, my_pub.as_bytes());
-        zeroize::Zeroizing::new(XChaCha20Poly1305::new((&key).into()).decrypt(XNonce::from_slice(&blob[32..56]), &blob[56..]).ok()?)
+            })
+        })
+        .flatten();
+    // (A classical blob's random nonce can look like a hybrid's length.)
+    let plain: zeroize::Zeroizing<Vec<u8>> = match opened {
+        Some(p) => p,
+        None => {
+            let eph_pub: [u8; 32] = blob[..32].try_into().ok()?;
+            let shared = secret.diffie_hellman(&PublicKey::from(eph_pub));
+            let key = sealed_key(shared.as_bytes(), &eph_pub, my_pub.as_bytes());
+            zeroize::Zeroizing::new(XChaCha20Poly1305::new((&key).into()).decrypt(XNonce::from_slice(&blob[32..56]), &blob[56..]).ok()?)
+        }
     };
     let wire: Wire = ciborium::from_reader(plain.as_slice()).ok()?;
     Some((wire.sender_identity, Incoming { olm_type: wire.olm_type, body: wire.olm, pq: wire.pq }))
@@ -757,6 +772,18 @@ mod tests {
             c
         })
         .unwrap();
+        assert!(unseal(&b_inbox, &[9; 32], &blob).is_none());
+        assert!(unseal(&b_inbox, &fetch_of(&b_inbox), &blob).is_some());
+        // Once their reply details gave an ML-KEM-1024 key, it's used, and
+        // the same fetch secret opens it.
+        let blob = encrypt(&a_acc, &mut sess, &first(&a_key, "1024", &a_card, &b_card.inbox_pub), &{
+            let mut c = b_card.clone();
+            c.inbox_kem = Some(inbox_kem_public(&fetch_of(&b_inbox)));
+            c.inbox_kem1024 = Some(inbox_kem1024_public(&fetch_of(&b_inbox)));
+            c
+        })
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([blob[32], blob[33]]) as usize, crate::pq::KEM1024_CT);
         assert!(unseal(&b_inbox, &[9; 32], &blob).is_none());
         assert!(unseal(&b_inbox, &fetch_of(&b_inbox), &blob).is_some());
     }
@@ -884,7 +911,7 @@ mod tests {
         // Bob's reply is wrapped for Alice's ratchet key.
         let blob = encrypt_with(&b_acc, &mut b_sess, &mut b_r, &first(&b_key, "hey alice", &b_card, &a_card.inbox_pub), &a_card).unwrap();
         let (sender, msg) = unseal(&a_inbox, &fetch_of(&a_inbox), &blob).unwrap();
-        assert!(msg.pq.as_ref().is_some_and(|h| h.ct.len() == crate::pq::KEM_CT));
+        assert!(msg.pq.as_ref().is_some_and(|h| h.ct.len() == crate::pq::KEM1024_CT), "both current apps: ML-KEM-1024");
         // Olm and the inbox keys alone don't open it: the ratchet key is needed.
         let mut a_copy = Account::from_pickle(a_acc.pickle());
         assert!(decrypt(&mut a_copy, Some(Session::from_pickle(a_sess.pickle())), sender, &msg).is_none());
@@ -940,7 +967,7 @@ mod tests {
     fn first_messages_and_replies_are_the_same_size() {
         let (a_key, a_acc, _, a_card) = party("a.onion");
         let (_, mut b_acc, b_inbox, b_card) = party("b.onion");
-        let reply_info = |c: &ContactCard| ReplyInfo { pillar: c.pillar.clone(), inbox_pub: c.inbox_pub, inbox_ids: c.inbox_ids.clone(), inbox_kem: c.inbox_kem.clone() };
+        let reply_info = |c: &ContactCard| ReplyInfo { pillar: c.pillar.clone(), inbox_pub: c.inbox_pub, inbox_ids: c.inbox_ids.clone(), inbox_kem: c.inbox_kem.clone(), inbox_kem1024: None };
         let mut a_sess = outbound_session(&a_acc, &b_card, None).unwrap();
         let mut f = first(&a_key, "hi bob", &a_card, &b_card.inbox_pub);
         f.reply = Some(reply_info(&a_card));

@@ -75,7 +75,7 @@ We design for **Adversary A11: the lethal state actor** — unlimited resources,
 - Auto-lock after 15 minutes (5 in High-risk mode).
 
 **Post-quantum**
-Private messages and new room keys are sealed with a hybrid of X25519 and ML-KEM-768, so traffic recorded today stays unreadable to future quantum computers. Every post, profile and card carries an **ML-DSA-65** signature that followers check against a pinned key. Posts, files and backups already use 256-bit symmetric keys.
+Private messages are sealed with a hybrid of X25519 and ML-KEM-1024 (ML-KEM-768 for new room keys and older apps), and room admin actions carry ML-DSA-87 signatures, so traffic recorded today stays unreadable to future quantum computers. Every post, profile and card carries an **ML-DSA-65** signature that followers check against a pinned key. Posts, files and backups already use 256-bit symmetric keys.
 
 **Updates**
 Signed by a majority of pinned release keys (hybrid Ed25519 + ML-DSA-65). Only newer versions install. They spread from Pillar to Pillar or get handed over as a file. Apps take a release only when two Pillars carry the identical one (no targeted updates), wait three days, and drop any release a majority of keys revokes. On Android, the system installer asks you and only accepts an APK signed like the one you have.

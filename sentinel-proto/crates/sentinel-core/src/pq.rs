@@ -2,31 +2,45 @@
 //! signature is safe as long as *either* the classical or the post-quantum
 //! algorithm holds.
 //!
-//! - **Key exchange:** X25519 + ML-KEM-768 (FIPS 203). Someone recording
+//! - **Key exchange:** X25519 + ML-KEM (FIPS 203). Someone recording
 //!   traffic today to decrypt with a quantum computer later ("harvest now,
-//!   decrypt later") also has to break ML-KEM.
+//!   decrypt later") also has to break ML-KEM. New keys are ML-KEM-1024
+//!   (the level the NSA's CNSA 2.0 asks for), published next to the
+//!   ML-KEM-768 key older apps use; both come from the same seed, and
+//!   [`encapsulate`] / [`decapsulate`] tell them apart by size.
 //! - **Signatures:** Ed25519 + ML-DSA-65 (FIPS 204), for things that must
-//!   stay trustworthy for years, like signed updates.
+//!   stay trustworthy for years, like signed updates. Room admin entries,
+//!   moderator actions and Apps carry ML-DSA-87 (the level the NSA's CNSA
+//!   2.0 asks for) next to Ed25519: see [`PqSig`].
 //!
 //! Symmetric parts (XChaCha20-Poly1305, BLAKE3, Argon2id, all with 256-bit
 //! keys) already hold up against quantum computers.
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ml_dsa::{MlDsa65, Signature, SigningKey as DsaSigningKey, VerifyingKey as DsaVerifyingKey};
-use ml_kem::{Decapsulate as _, KeyExport as _, MlKem768};
+use ml_dsa::{MlDsa65, MlDsa87, Signature, SigningKey as DsaSigningKey, VerifyingKey as DsaVerifyingKey};
+use ml_kem::{Decapsulate as _, KeyExport as _, MlKem1024, MlKem768};
 use zeroize::Zeroizing;
 
 /// ML-KEM-768 public key size.
 pub const KEM_PUBLIC: usize = 1184;
 /// ML-KEM-768 ciphertext size.
 pub const KEM_CT: usize = 1088;
+/// ML-KEM-1024 public key and ciphertext sizes.
+pub const KEM1024_PUBLIC: usize = 1568;
+pub const KEM1024_CT: usize = 1568;
 /// ML-DSA-65 public key and signature sizes.
 pub const DSA_PUBLIC: usize = 1952;
 pub const DSA_SIG: usize = 3309;
 
+/// ML-DSA-87 public key and signature sizes.
+pub const DSA87_PUBLIC: usize = 2592;
+pub const DSA87_SIG: usize = 4627;
+
 type Dk = ml_kem::DecapsulationKey<MlKem768>;
 type Ek = ml_kem::EncapsulationKey<MlKem768>;
+type Dk1024 = ml_kem::DecapsulationKey<MlKem1024>;
+type Ek1024 = ml_kem::EncapsulationKey<MlKem1024>;
 
 /// A new ML-KEM key: its 64-byte seed (the secret).
 pub fn kem_seed() -> Zeroizing<[u8; 64]> {
@@ -40,28 +54,56 @@ fn dk(seed: &[u8; 64]) -> Dk {
     Dk::from_seed((*seed).into())
 }
 
-/// The public key for a seed.
+/// The ML-KEM-768 public key for a seed (what older apps can use).
 pub fn kem_public(seed: &[u8; 64]) -> Vec<u8> {
     dk(seed).encapsulation_key().to_bytes().to_vec()
 }
 
-/// Encapsulate to a public key: (ciphertext, shared secret).
-pub fn encapsulate(public: &[u8]) -> Option<(Vec<u8>, Zeroizing<[u8; 32]>)> {
-    let key: &ml_kem::Key<Ek> = public.try_into().ok()?;
-    let ek = Ek::new(key).ok()?;
-    // FIPS 203 encapsulation with fresh randomness from the OS.
-    let m = Zeroizing::new(crate::random_bytes::<32>());
-    let (ct, ss) = ek.encapsulate_deterministic(&(*m).into());
-    let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&ss);
-    Some((ct.to_vec(), out))
+/// The ML-KEM-1024 public key for the same seed.
+pub fn kem1024_public(seed: &[u8; 64]) -> Vec<u8> {
+    Dk1024::from_seed((*seed).into()).encapsulation_key().to_bytes().to_vec()
 }
 
-pub fn decapsulate(seed: &[u8; 64], ct: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
-    let ct: &ml_kem::Ciphertext<MlKem768> = ct.try_into().ok()?;
-    let ss = dk(seed).decapsulate(ct);
+/// An ML-KEM public key of either size.
+pub fn is_kem_public(k: &[u8]) -> bool {
+    k.len() == KEM_PUBLIC || k.len() == KEM1024_PUBLIC
+}
+
+/// The strongest usable key of a pair: the ML-KEM-1024 one when there is
+/// one, else the ML-KEM-768 one.
+pub fn best_kem<'a>(k1024: Option<&'a [u8]>, k768: Option<&'a [u8]>) -> Option<&'a [u8]> {
+    k1024.filter(|k| k.len() == KEM1024_PUBLIC).or(k768.filter(|k| k.len() == KEM_PUBLIC))
+}
+
+/// Encapsulate to a public key of either size: (ciphertext, shared secret).
+pub fn encapsulate(public: &[u8]) -> Option<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+    // FIPS 203 encapsulation with fresh randomness from the OS.
+    let m = Zeroizing::new(crate::random_bytes::<32>());
     let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&ss);
+    let ct = if public.len() == KEM1024_PUBLIC {
+        let key: &ml_kem::Key<Ek1024> = public.try_into().ok()?;
+        let (ct, ss) = Ek1024::new(key).ok()?.encapsulate_deterministic(&(*m).into());
+        out.copy_from_slice(&ss);
+        ct.to_vec()
+    } else {
+        let key: &ml_kem::Key<Ek> = public.try_into().ok()?;
+        let (ct, ss) = Ek::new(key).ok()?.encapsulate_deterministic(&(*m).into());
+        out.copy_from_slice(&ss);
+        ct.to_vec()
+    };
+    Some((ct, out))
+}
+
+/// Decapsulate a ciphertext of either size (the seed makes both keys).
+pub fn decapsulate(seed: &[u8; 64], ct: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    if ct.len() == KEM1024_CT {
+        let ct: &ml_kem::Ciphertext<MlKem1024> = ct.try_into().ok()?;
+        out.copy_from_slice(&Dk1024::from_seed((*seed).into()).decapsulate(ct));
+    } else {
+        let ct: &ml_kem::Ciphertext<MlKem768> = ct.try_into().ok()?;
+        out.copy_from_slice(&dk(seed).decapsulate(ct));
+    }
     Some(out)
 }
 
@@ -213,6 +255,100 @@ impl HybridPublic {
     }
 }
 
+// ---- ML-DSA-87 halves for room signatures ----
+
+/// An ML-DSA-87 public key for a 32-byte seed.
+pub fn dsa87_public(seed: &[u8; 32]) -> Vec<u8> {
+    let sk = DsaSigningKey::<MlDsa87>::from_seed(&(*seed).into());
+    sk.expanded_key().verifying_key().encode().to_vec()
+}
+
+pub fn dsa87_sign(seed: &[u8; 32], msg: &[u8], ctx: &[u8]) -> Option<Vec<u8>> {
+    let sk = DsaSigningKey::<MlDsa87>::from_seed(&(*seed).into());
+    sk.expanded_key().sign_deterministic(msg, ctx).ok().map(|s| s.encode().to_vec())
+}
+
+pub fn dsa87_verify(public: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+    let Ok(enc) = <&ml_dsa::EncodedVerifyingKey<MlDsa87>>::try_from(public) else { return false };
+    let vk = DsaVerifyingKey::<MlDsa87>::decode(enc);
+    let Ok(sig) = Signature::<MlDsa87>::try_from(sig) else { return false };
+    vk.verify_with_context(msg, ctx, &sig)
+}
+
+/// The ML-DSA-87 seed that goes with a room signing key (the admin's or a
+/// moderator's Ed25519 seed). Behind a hash, so recovering the Ed25519
+/// secret from its public key doesn't give this one.
+pub fn room_dsa_seed(ed_seed: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(blake3::derive_key("sentinel/v1/room-signer-mldsa87", ed_seed))
+}
+
+pub fn room_dsa_public(ed_seed: &[u8; 32]) -> Vec<u8> {
+    dsa87_public(&room_dsa_seed(ed_seed))
+}
+
+/// Short fingerprint of an ML-DSA public key (kept where the whole key
+/// would be too big, like the moderator list).
+pub fn dsa_fingerprint(public: &[u8]) -> [u8; 32] {
+    blake3::derive_key("sentinel/v1/mldsa-fingerprint", public)
+}
+
+/// The post-quantum half of a signature on a room object, carried in the
+/// object itself as its `pq` field. Ed25519 signs the whole body (this
+/// field included); ML-DSA-87 signs the body **without** this field.
+///
+/// Apps from before this ignore the field, so they still read everything.
+/// The part ML-DSA signs is found by taking the `pq` entry out of the CBOR
+/// map as it arrived, never by re-encoding the struct: fields this app
+/// version doesn't know stay covered, so newer apps can add fields.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PqSig {
+    #[serde(with = "bytes")]
+    pub key: Vec<u8>,
+    #[serde(with = "bytes")]
+    pub sig: Vec<u8>,
+}
+
+const PQ_FIELD: &str = "pq";
+
+/// A CBOR map without its `pq` entry, written back out.
+fn without_pq(body: &[u8]) -> Option<Vec<u8>> {
+    let mut v: ciborium::value::Value = ciborium::from_reader(body).ok()?;
+    let ciborium::value::Value::Map(m) = &mut v else { return None };
+    m.retain(|(k, _)| k.as_text() != Some(PQ_FIELD));
+    let mut out = Vec::new();
+    ciborium::into_writer(&v, &mut out).ok()?;
+    Some(out)
+}
+
+impl PqSig {
+    /// Sign `unsigned`: the object encoded with its `pq` field empty.
+    pub fn make(ed_seed: &[u8; 32], ctx: &[u8], unsigned: &[u8]) -> Option<Self> {
+        let msg = without_pq(unsigned)?;
+        let seed = room_dsa_seed(ed_seed);
+        Some(PqSig { key: dsa87_public(&seed), sig: dsa87_sign(&seed, &msg, ctx)? })
+    }
+
+    /// Check against the exact body bytes it arrived in.
+    pub fn check(&self, ctx: &[u8], body: &[u8]) -> bool {
+        self.key.len() == DSA87_PUBLIC && self.sig.len() == DSA87_SIG && without_pq(body).is_some_and(|m| dsa87_verify(&self.key, &m, ctx, &self.sig))
+    }
+}
+
+/// CBOR byte strings (not arrays of numbers) for keys and signatures.
+mod bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(v)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        match ciborium::value::Value::deserialize(d)? {
+            ciborium::value::Value::Bytes(b) => Ok(b),
+            _ => Err(serde::de::Error::custom("expected bytes")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +369,16 @@ mod tests {
         // Wrong context or X25519 key: no.
         assert!(open("other", b"r1", &x, Some(&seed), &b).is_none());
         assert!(open("test", b"r1", &crate::random_bytes::<32>(), Some(&seed), &b).is_none());
+        // ML-KEM-1024, from the same seed: opens with the same secret.
+        let pk1024 = kem1024_public(&seed);
+        assert_eq!(pk1024.len(), KEM1024_PUBLIC);
+        let b = seal("test", b"r1", &x_pub, Some(&pk1024), b"room secret").unwrap();
+        assert_eq!(u16::from_le_bytes([b[32], b[33]]) as usize, KEM1024_CT);
+        assert_eq!(&**open("test", b"r1", &x, Some(&seed), &b).unwrap(), b"room secret");
+        assert!(open("test", b"r1", &x, Some(&kem_seed()), &b).is_none());
+        assert_eq!(best_kem(Some(&pk1024), Some(&pk)), Some(pk1024.as_slice()));
+        assert_eq!(best_kem(None, Some(&pk)), Some(pk.as_slice()));
+        assert_eq!(best_kem(Some(&pk), None), None, "a 768 key in the 1024 slot doesn't count");
         // Classical-only still works for people without an ML-KEM key yet.
         let c = seal("test", b"", &x_pub, None, b"hi").unwrap();
         assert_eq!(&**open("test", b"", &x, None, &c).unwrap(), b"hi");

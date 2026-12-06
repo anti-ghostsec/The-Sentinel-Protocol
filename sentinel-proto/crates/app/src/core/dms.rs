@@ -89,6 +89,7 @@ fn my_intro_card(account: &Account, st: &DmState, pillar: &str) -> ContactCard {
         minute: social::coarse_minute(),
         inbox_kem: Some(dm::inbox_kem_public(&st.fetch_secret)),
         prekey_days: Vec::new(),
+        inbox_kem1024: None,
     }
 }
 
@@ -385,6 +386,7 @@ impl Core {
                     inbox_pub: dm::inbox_public(&st.inbox_secret),
                     inbox_ids: dm::upcoming_inbox_ids(&st.fetch_secret),
                     inbox_kem: Some(dm::inbox_kem_public(&st.fetch_secret)),
+                    inbox_kem1024: Some(dm::inbox_kem1024_public(&st.fetch_secret)),
                 }),
                 credits: if own || out.iter().any(|o| targets.iter().any(|t| t.olm_identity == o.olm)) { Vec::new() } else { credits.clone() },
                 purchase: if own || out.iter().any(|o| targets.iter().any(|t| t.olm_identity == o.olm)) { None } else { purchase.clone() },
@@ -731,6 +733,9 @@ impl Core {
                 cc.inbox_ids = r.inbox_ids;
                 if r.inbox_kem.is_some() {
                     cc.inbox_kem = r.inbox_kem;
+                }
+                if r.inbox_kem1024.as_ref().is_some_and(|k| k.len() == sentinel_core::pq::KEM1024_PUBLIC) {
+                    cc.inbox_kem1024 = r.inbox_kem1024;
                 }
             }
             c.introduced = true; // they replied, so they have my card

@@ -59,7 +59,7 @@ Turn it on in the app (Settings → Help run Sentinel), or run the one-file Pill
 - **Sealed everything.** Posts, profiles and messages are encrypted and padded before they leave your device. Pillars store data they can't read.
 - **Reading without revealing.** Timelines, Discover and mailboxes are fetched in shared buckets over separate Tor circuits, so nobody learns who you follow, what you read, or how many messages you get.
 - **Deniable messages.** The person you talk to knows it's you, but can't prove it to anyone else.
-- **Post-quantum.** Messages and room keys use a hybrid of X25519 and ML-KEM-768. Signatures, credits and updates are quantum-safe too.
+- **Post-quantum.** Messages and room keys use a hybrid of X25519 and ML-KEM (ML-KEM-1024, the NSA's recommended level, for messages). Signatures, room admin actions, credits and updates are quantum-safe too.
 - **Anonymous credits.** Pay for paid rooms or for keeping files longer with zero-knowledge proofs: nobody can trace who paid whom.
 - **Safety built in.** Emergency passphrase (silently erases the real account), disguise mode (the app becomes a working calculator), key files, auto-lock, panic wipe, screen protection, High-risk mode, and recovery words to take your account to a new device.
 - **Reliable delivery.** If someone's Pillar is down, your message is handed to another Pillar that keeps trying for a week, so it arrives even after you've gone offline.

@@ -815,7 +815,7 @@ mod tests {
         let mod_seed = [23u8; 32];
         let mut m = crate::room_auth::new_moderator(&room_id, &[0; 32], None, None);
         m.key = ed25519_dalek::SigningKey::from_bytes(&mod_seed).verifying_key().to_bytes();
-        let entry = crate::room_auth::Entry { room_id, seq: 1, prev: [0; 32], action: crate::room_auth::Action::Moderators { mods: vec![m], approval: true } };
+        let entry = crate::room_auth::Entry { room_id, seq: 1, prev: [0; 32], action: crate::room_auth::Action::Moderators { mods: vec![m], approval: true }, pq: None };
         let (named, _) = crate::room_auth::sign(&admin, &entry);
         let RoomBlob::Answer { sealed: s3, signed: by_mod, proof: p3, .. } = answer(&room_id, &req, Some(&secret), 3, &mod_seed, named) else { panic!() };
         assert!(answer_genuine(&room_id, &req.reply, &mp, &s3, 3, &by_mod, &p3));

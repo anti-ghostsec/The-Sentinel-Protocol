@@ -188,6 +188,11 @@ pub struct ContactCard {
     /// the same to apps from before this field.)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prekey_days: Vec<(u64, [u8; 32])>,
+    /// Their inbox ML-KEM-1024 key, learned from their messages' reply
+    /// details (never in a card they publish or introduce themselves
+    /// with: older apps check those against a MAC of the fields they know).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_kem1024: Option<Vec<u8>>,
 }
 
 /// Current Unix time coarsened to the minute.

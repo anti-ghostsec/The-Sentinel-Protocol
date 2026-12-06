@@ -6,7 +6,9 @@
 //! who records traffic and later gets hold of a device could open every
 //! recorded message's outer layer, and then only Olm is left.
 //!
-//! So each side also keeps short-lived ML-KEM-768 keys per conversation:
+//! So each side also keeps short-lived ML-KEM keys per conversation: each
+//! as an ML-KEM-768 key (what older apps use) and the ML-KEM-1024 key from
+//! the same seed (used once the other side has shown it has one):
 //!
 //! - Every message carries the sender's newest public key.
 //! - Every message, once the other side's key is known, is encrypted under
@@ -41,6 +43,11 @@ struct Own {
     seed: Vec<u8>,
     public: Vec<u8>,
     id: [u8; 8],
+    /// The same seed's ML-KEM-1024 key (empty for keys made before it).
+    #[serde(default)]
+    public1024: Vec<u8>,
+    #[serde(default)]
+    id1024: [u8; 8],
     /// The other side has encrypted to it.
     used: bool,
     /// Day it was replaced (0: it's my newest).
@@ -65,9 +72,12 @@ pub struct PqRatchet {
 /// What a message carries for the ratchet.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Header {
-    /// The sender's newest ML-KEM public key.
+    /// The sender's newest ML-KEM-768 public key.
     #[serde(with = "bytes")]
     pub key: Vec<u8>,
+    /// The same key as ML-KEM-1024 (apps from before it don't send one).
+    #[serde(default, with = "bytes", skip_serializing_if = "Vec::is_empty")]
+    pub key1024: Vec<u8>,
     /// ML-KEM ciphertext for the recipient's key `to` (empty: the sender
     /// didn't know a key yet, and the body isn't encrypted by this layer).
     #[serde(default, with = "bytes")]
@@ -80,6 +90,17 @@ fn key_id(public: &[u8]) -> [u8; 8] {
     let mut id = [0u8; 8];
     id.copy_from_slice(&blake3::hash(public).as_bytes()[..8]);
     id
+}
+
+/// What the sender's keys are bound to the message with. Encrypted to an
+/// ML-KEM-1024 key, the sender knows the other side is a current app, so
+/// both its keys are bound; otherwise just the one older apps check.
+fn aad_for(ct: &[u8], key: &[u8], key1024: &[u8]) -> Vec<u8> {
+    let mut aad = key.to_vec();
+    if ct.len() == crate::pq::KEM1024_CT {
+        aad.extend_from_slice(key1024);
+    }
+    aad
 }
 
 fn message_key(ss: &[u8; 32], bind: &[u8], ct: &[u8]) -> zeroize::Zeroizing<[u8; 32]> {
@@ -105,21 +126,24 @@ impl PqRatchet {
             }
             let seed = crate::pq::kem_seed();
             let public = crate::pq::kem_public(&seed);
-            self.mine.push(Own { seed: seed.to_vec(), id: key_id(&public), public, used: false, retired: 0 });
+            let public1024 = crate::pq::kem1024_public(&seed);
+            self.mine.push(Own { seed: seed.to_vec(), id: key_id(&public), id1024: key_id(&public1024), public, public1024, used: false, retired: 0 });
         }
         self.prune(today);
-        let key = self.mine.last().expect("just made").public.clone();
+        let newest = self.mine.last().expect("just made");
+        let (key, key1024) = (newest.public.clone(), newest.public1024.clone());
         let sealed = self.theirs.as_deref().and_then(|theirs| {
             let (ct, ss) = crate::pq::encapsulate(theirs)?;
             let nonce = crate::random_bytes::<24>();
             let k = message_key(&ss, bind, &ct);
+            let aad = aad_for(&ct, &key, &key1024);
             let mut body = nonce.to_vec();
-            body.extend(XChaCha20Poly1305::new((&*k).into()).encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad: &key }).ok()?);
+            body.extend(XChaCha20Poly1305::new((&*k).into()).encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad: &aad }).ok()?);
             Some((ct, key_id(theirs), body))
         });
         match sealed {
-            Some((ct, to, body)) => (Header { key, ct, to }, body),
-            None => (Header { key, ct: Vec::new(), to: [0; 8] }, plain.to_vec()),
+            Some((ct, to, body)) => (Header { key, key1024, ct, to }, body),
+            None => (Header { key, key1024, ct: Vec::new(), to: [0; 8] }, plain.to_vec()),
         }
     }
 
@@ -129,7 +153,7 @@ impl PqRatchet {
         let plain = if header.ct.is_empty() {
             body.to_vec()
         } else {
-            let own = self.mine.iter_mut().find(|k| k.id == header.to)?;
+            let own = self.mine.iter_mut().find(|k| k.id == header.to || (k.id1024 == header.to && !k.public1024.is_empty()))?;
             let seed: [u8; 64] = own.seed.as_slice().try_into().ok()?;
             let seed = zeroize::Zeroizing::new(seed);
             let ss = crate::pq::decapsulate(&seed, &header.ct)?;
@@ -137,12 +161,13 @@ impl PqRatchet {
                 return None;
             }
             let k = message_key(&ss, bind, &header.ct);
-            let plain = XChaCha20Poly1305::new((&*k).into()).decrypt(XNonce::from_slice(&body[..24]), Payload { msg: &body[24..], aad: &header.key }).ok()?;
+            let aad = aad_for(&header.ct, &header.key, &header.key1024);
+            let plain = XChaCha20Poly1305::new((&*k).into()).decrypt(XNonce::from_slice(&body[..24]), Payload { msg: &body[24..], aad: &aad }).ok()?;
             own.used = true;
             plain
         };
-        if header.key.len() == crate::pq::KEM_PUBLIC {
-            self.theirs = Some(header.key.clone());
+        if let Some(k) = crate::pq::best_kem(Some(&header.key1024), Some(&header.key)) {
+            self.theirs = Some(k.to_vec());
         }
         self.prune(today);
         Some(plain)
@@ -211,12 +236,12 @@ mod tests {
         assert_eq!(h1.key, h2.key, "same key until Bob has used it");
         // Bob replies: encrypted to Alice's key, carrying his.
         let (h3, body3) = pass(&mut b, &mut a, 10, b"hello");
-        assert_eq!(h3.ct.len(), crate::pq::KEM_CT);
+        assert_eq!(h3.ct.len(), crate::pq::KEM1024_CT, "both current apps: ML-KEM-1024");
         assert!(!body3.windows(5).any(|w| w == b"hello"));
         // Alice's key was used: her next message brings a new one.
         let (h4, _) = pass(&mut a, &mut b, 10, b"how are you");
         assert_ne!(h4.key, h1.key);
-        assert_eq!(h4.ct.len(), crate::pq::KEM_CT);
+        assert_eq!(h4.ct.len(), crate::pq::KEM1024_CT);
         // And Bob's next brings a new one of his.
         let (h5, _) = pass(&mut b, &mut a, 10, b"fine");
         assert_ne!(h5.key, h3.key);
@@ -252,6 +277,19 @@ mod tests {
     }
 
     #[test]
+    fn an_older_app_without_1024_keys_still_gets_768() {
+        let (mut a, mut old) = (PqRatchet::default(), PqRatchet::default());
+        // An older app's message: no ML-KEM-1024 key in it.
+        let (mut h, body) = old.seal(10, BIND, b"hi");
+        h.key1024.clear();
+        assert!(a.open(10, BIND, &h, &body).is_some());
+        // So the reply is encrypted to its ML-KEM-768 key, which it can open.
+        let (r, rbody) = a.seal(10, BIND, b"hello");
+        assert_eq!(r.ct.len(), crate::pq::KEM_CT);
+        assert_eq!(old.open(10, BIND, &r, &rbody).as_deref(), Some(&b"hello"[..]));
+    }
+
+    #[test]
     fn wrong_conversation_or_changed_bytes_fail() {
         let (mut a, mut b) = (PqRatchet::default(), PqRatchet::default());
         pass(&mut a, &mut b, 10, b"1");
@@ -264,6 +302,9 @@ mod tests {
         let mut swapped = h.clone();
         swapped.key = crate::pq::kem_public(&crate::pq::kem_seed());
         assert!(a.clone().open(10, BIND, &swapped, &body).is_none());
+        let mut swapped = h.clone();
+        swapped.key1024 = crate::pq::kem1024_public(&crate::pq::kem_seed());
+        assert!(a.clone().open(10, BIND, &swapped, &body).is_none(), "the ML-KEM-1024 key is bound too");
         // Someone without Alice's keys gets nothing.
         assert!(PqRatchet::default().open(10, BIND, &h, &body).is_none());
         assert!(a.open(10, BIND, &h, &body).is_some());
@@ -275,7 +316,7 @@ mod tests {
         let (h, _) = a.seal(1, BIND, b"x");
         let mut out = Vec::new();
         ciborium::into_writer(&h, &mut out).unwrap();
-        assert!(out.len() < crate::pq::KEM_PUBLIC + 40, "keys are byte strings, not lists of numbers");
+        assert!(out.len() < crate::pq::KEM_PUBLIC + crate::pq::KEM1024_PUBLIC + 60, "keys are byte strings, not lists of numbers");
         let back: Header = ciborium::from_reader(out.as_slice()).unwrap();
         assert_eq!(back.key, h.key);
         // The state survives being stored.

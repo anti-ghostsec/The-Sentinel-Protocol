@@ -80,8 +80,8 @@ impl RoomApps {
         self.list.iter().any(|a| a.id == *id)
     }
 
-    pub fn accept_snapshot(&mut self, room_id: &[u8; 32], signed: &[u8]) {
-        let Some(s) = apps::verify_snapshot(room_id, signed) else { return };
+    pub fn accept_snapshot(&mut self, room_id: &[u8; 32], admin_pq: Option<&[u8]>, signed: &[u8]) {
+        let Some(s) = apps::verify_snapshot(room_id, admin_pq, signed) else { return };
         if !self.has(&s.app) {
             return;
         }
@@ -92,8 +92,8 @@ impl RoomApps {
         self.snaps.insert(k, s);
     }
 
-    pub fn accept_code(&mut self, room_id: &[u8; 32], signed: &[u8]) {
-        let Some(p) = apps::verify_code(room_id, signed) else { return };
+    pub fn accept_code(&mut self, room_id: &[u8; 32], admin_pq: Option<&[u8]>, signed: &[u8]) {
+        let Some(p) = apps::verify_code(room_id, admin_pq, signed) else { return };
         let k = hex(&p.app);
         if !self.has(&p.app) || builtin(&p.app).is_some() || self.code.contains_key(&k) {
             return;
@@ -427,7 +427,7 @@ impl Core {
                 // Exactly the commands the new cut adds.
                 let add: Vec<(OrderKey, &RoomMsg)> = commands(x, app).into_iter().filter(|(_, m)| place(&old_cut, &m.session, m.index).is_none() && place(&cut, &m.session, m.index) == Some(true)).collect();
                 let state = apply_all(x, app, &prog, start, &add);
-                snaps.push(Snapshot { room_id: *room_id, app: app.id, version: x.apps.version + 1 + n as u64, cut, state });
+                snaps.push(Snapshot { room_id: *room_id, app: app.id, version: x.apps.version + 1 + n as u64, cut, state, pq: None });
             }
         }
         let repost_code = x.members.len() != x.apps.code_members;

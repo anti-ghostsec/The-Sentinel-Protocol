@@ -38,7 +38,11 @@ pub const UNKNOWN_KEY: &str = "unknown mix key";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MixKey {
     pub x25519: [u8; 32],
+    /// ML-KEM-768 (what older apps seal to).
     pub kem: Vec<u8>,
+    /// The same seed's ML-KEM-1024 key (preferred when the Pillar has one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem1024: Option<Vec<u8>>,
 }
 
 impl MixKey {
@@ -77,7 +81,8 @@ impl MixSecret {
 
     pub fn public(&self) -> MixKey {
         let x = x25519_dalek::StaticSecret::from(self.x25519());
-        MixKey { x25519: *x25519_dalek::PublicKey::from(&x).as_bytes(), kem: crate::pq::kem_public(&self.kem_seed()) }
+        let seed = self.kem_seed();
+        MixKey { x25519: *x25519_dalek::PublicKey::from(&x).as_bytes(), kem: crate::pq::kem_public(&seed), kem1024: Some(crate::pq::kem1024_public(&seed)) }
     }
 }
 
@@ -114,7 +119,8 @@ fn seal_layer(key: &MixKey, step: Step, delay_secs: u32) -> Option<Vec<u8>> {
     let len = cbor(&layer).len();
     let target = len.div_ceil(PAD) * PAD;
     layer.pad = vec![0u8; target.saturating_sub(len + 4)];
-    crate::pq::seal(CONTEXT, &key.x25519, &key.x25519, Some(&key.kem), &cbor(&layer))
+    let kem = crate::pq::best_kem(key.kem1024.as_deref(), Some(&key.kem))?;
+    crate::pq::seal(CONTEXT, &key.x25519, &key.x25519, Some(kem), &cbor(&layer))
 }
 
 /// Wrap a deposit for a route of mix Pillars (first hop first). Returns the
@@ -145,8 +151,8 @@ pub fn unwrap(secret: &MixSecret, packet: &[u8]) -> Option<(Step, u32)> {
     }
     let kem = secret.kem_seed();
     let x = secret.x25519();
-    let public = secret.public();
-    let plain = crate::pq::open(CONTEXT, &public.x25519, &x, Some(&kem), packet)?;
+    let x_pub = *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(x)).as_bytes();
+    let plain = crate::pq::open(CONTEXT, &x_pub, &x, Some(&kem), packet)?;
     let layer: Layer = ciborium::from_reader(plain.as_slice()).ok()?;
     Some((layer.step, layer.delay_secs.min(600)))
 }
@@ -179,5 +185,21 @@ mod tests {
         // Same size whatever's inside (padded).
         let p2 = wrap(&route, Step::Deliver { pillar: "x".into(), shard: 1, blob: vec![0; 3000], nonce: 1 }).unwrap();
         assert_eq!(p.len(), p2.len());
+    }
+
+    #[test]
+    fn pillars_with_and_without_ml_kem_1024() {
+        let (a, b) = (MixSecret::generate(), MixSecret::generate());
+        // An older Pillar publishes only its ML-KEM-768 key.
+        let old = MixKey { kem1024: None, ..b.public() };
+        let back = MixKey::decode(&old.encode()).unwrap();
+        assert_eq!(back.kem1024, None);
+        let route = vec![("a.onion".to_string(), a.public()), ("b.onion".to_string(), old)];
+        let deliver = Step::Deliver { pillar: "d.onion".into(), shard: 1, blob: vec![5], nonce: 1 };
+        let p = wrap(&route, deliver.clone()).unwrap();
+        assert_eq!(u16::from_le_bytes([p[32], p[33]]) as usize, crate::pq::KEM1024_CT, "a current Pillar: ML-KEM-1024");
+        let Some((Step::Forward { packet, .. }, _)) = unwrap(&a, &p) else { panic!() };
+        assert_eq!(u16::from_le_bytes([packet[32], packet[33]]) as usize, crate::pq::KEM_CT, "the older one: ML-KEM-768");
+        assert_eq!(unwrap(&b, &packet).unwrap().0, deliver);
     }
 }
